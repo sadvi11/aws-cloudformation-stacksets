@@ -1,0 +1,63 @@
+name: CI
+
+# Runs entirely free with no AWS account. cfn-lint validates CloudFormation
+# offline against AWS's published resource specification, which makes this the
+# most completely verifiable of my infrastructure repositories - there is no
+# "but it was never deployed" caveat on template correctness itself.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Lint and assert the templates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - run: pip install cfn-lint pytest pyyaml
+
+      - name: cfn-lint the real templates
+        run: cfn-lint templates/*.yaml
+
+      # The half that proves the linter is doing anything. If cfn-lint were
+      # misconfigured to check nothing, everything above would still pass.
+      - name: The insecure fixture MUST be rejected
+        run: |
+          if cfn-lint tests/fixtures/insecure-baseline.yaml 2>/dev/null; then
+            echo "::error::cfn-lint ACCEPTED the deliberately insecure fixture"
+            exit 1
+          fi
+          echo "insecure fixture correctly rejected"
+
+      # cfn-lint answers "is this valid CloudFormation". These answer "does it
+      # carry the controls it claims" - a template with no encryption anywhere
+      # is perfectly valid.
+      - name: Assert the security properties
+        run: python -m pytest tests/ -v
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Template verification"
+            echo ""
+            echo "| Check | What it proves |"
+            echo "|---|---|"
+            echo "| \`cfn-lint\` on real templates | Valid CloudFormation, offline |"
+            echo "| \`cfn-lint\` on the insecure fixture | The linter detects something |"
+            echo "| Security assertions | Encryption, public access, multi-region trail |"
+            echo "| Same assertions against the fixture | Each check can actually fail |"
+            echo ""
+            echo "No AWS account required."
+          } >> "$GITHUB_STEP_SUMMARY"

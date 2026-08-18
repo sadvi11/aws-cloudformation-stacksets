@@ -1,0 +1,273 @@
+AWSTemplateFormatVersion: '2010-09-09'
+
+Description: >-
+  Security baseline deployed to every account in the organization via
+  StackSets: a validated multi-region CloudTrail, AWS Config with four rules,
+  GuardDuty, and encrypted log storage with a lifecycle policy.
+
+# =============================================================================
+# Why a StackSet rather than running this per account
+# =============================================================================
+# A baseline applied by hand is a baseline that is missing from the account
+# nobody remembers. With service-managed StackSets and automatic deployment,
+# an account created tomorrow receives this without anyone doing anything -
+# which is the only version of "every account is covered" that stays true.
+#
+# Why CloudFormation and not Terraform for this specific job: StackSets are
+# the native mechanism for deploying into many accounts and regions from the
+# management account, and they use an AWS-managed trust path rather than
+# requiring credentials for every target account.
+# =============================================================================
+
+Parameters:
+  LogRetentionDays:
+    Type: Number
+    Default: 90
+    AllowedValues: [30, 90, 180, 365, 400, 545, 731, 1827, 3653]
+    Description: >-
+      CloudWatch retention. A default of "never expire" is the most common
+      source of quiet log spend - this forces an explicit choice.
+
+  NotificationEmail:
+    Type: String
+    Default: ''
+    Description: Optional address for security findings.
+
+  EnableGuardDuty:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: >-
+      Set false in accounts where GuardDuty is already enabled by a delegated
+      administrator, since enabling it twice is an error rather than a no-op.
+
+Conditions:
+  ShouldEnableGuardDuty: !Equals [!Ref EnableGuardDuty, 'true']
+  HasNotificationEmail: !Not [!Equals [!Ref NotificationEmail, '']]
+
+Resources:
+
+  # ---------------------------------------------------------------------------
+  # Audit log storage
+  # ---------------------------------------------------------------------------
+  TrailBucket:
+    Type: AWS::S3::Bucket
+    # Retain, deliberately. Deleting the stack should not destroy the audit
+    # record of what happened before it was deleted - that is precisely the
+    # window an attacker would want removed.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub 'cloudtrail-${AWS::AccountId}-${AWS::Region}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      LifecycleConfiguration:
+        Rules:
+          - Id: TransitionThenExpire
+            Status: Enabled
+            Transitions:
+              - StorageClass: STANDARD_IA
+                TransitionInDays: 30
+              - StorageClass: GLACIER
+                TransitionInDays: 90
+            ExpirationInDays: !Ref LogRetentionDays
+
+  TrailBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref TrailBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AWSCloudTrailAclCheck
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: s3:GetBucketAcl
+            Resource: !GetAtt TrailBucket.Arn
+          - Sid: AWSCloudTrailWrite
+            Effect: Allow
+            Principal:
+              Service: cloudtrail.amazonaws.com
+            Action: s3:PutObject
+            Resource: !Sub '${TrailBucket.Arn}/AWSLogs/${AWS::AccountId}/*'
+            Condition:
+              StringEquals:
+                's3:x-amz-acl': bucket-owner-full-control
+          # Without this, anything with s3:* in the account can read the audit
+          # trail over plain HTTP.
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt TrailBucket.Arn
+              - !Sub '${TrailBucket.Arn}/*'
+            Condition:
+              Bool:
+                'aws:SecureTransport': false
+
+  # ---------------------------------------------------------------------------
+  # CloudTrail
+  # ---------------------------------------------------------------------------
+  Trail:
+    Type: AWS::CloudTrail::Trail
+    DependsOn: TrailBucketPolicy
+    Properties:
+      TrailName: !Sub '${AWS::StackName}-trail'
+      S3BucketName: !Ref TrailBucket
+      IsLogging: true
+      # Multi-region, or activity in a region nobody watches is unrecorded -
+      # which is exactly where it would happen.
+      IsMultiRegionTrail: true
+      IncludeGlobalServiceEvents: true
+      # Detects tampering with the log files after the fact.
+      EnableLogFileValidation: true
+
+  # ---------------------------------------------------------------------------
+  # Config
+  # ---------------------------------------------------------------------------
+  ConfigRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: config.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWS_ConfigRole
+      Policies:
+        - PolicyName: ConfigDeliveryToBucket
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: s3:PutObject
+                Resource: !Sub '${TrailBucket.Arn}/AWSLogs/${AWS::AccountId}/Config/*'
+                Condition:
+                  StringEquals:
+                    's3:x-amz-acl': bucket-owner-full-control
+              - Effect: Allow
+                Action: s3:GetBucketAcl
+                Resource: !GetAtt TrailBucket.Arn
+
+  ConfigRecorder:
+    Type: AWS::Config::ConfigurationRecorder
+    Properties:
+      Name: !Sub '${AWS::StackName}-recorder'
+      RoleARN: !GetAtt ConfigRole.Arn
+      RecordingGroup:
+        AllSupported: true
+        IncludeGlobalResourceTypes: true
+
+  ConfigDeliveryChannel:
+    Type: AWS::Config::DeliveryChannel
+    Properties:
+      Name: !Sub '${AWS::StackName}-delivery'
+      S3BucketName: !Ref TrailBucket
+      S3KeyPrefix: config
+
+  # ---------------------------------------------------------------------------
+  # Config rules - a recorder with no rules observes everything and enforces
+  # nothing.
+  # ---------------------------------------------------------------------------
+  RuleS3PublicRead:
+    Type: AWS::Config::ConfigRule
+    DependsOn: ConfigRecorder
+    Properties:
+      ConfigRuleName: s3-bucket-public-read-prohibited
+      Source:
+        Owner: AWS
+        SourceIdentifier: S3_BUCKET_PUBLIC_READ_PROHIBITED
+
+  RuleEBSEncryption:
+    Type: AWS::Config::ConfigRule
+    DependsOn: ConfigRecorder
+    Properties:
+      ConfigRuleName: encrypted-volumes
+      Source:
+        Owner: AWS
+        SourceIdentifier: ENCRYPTED_VOLUMES
+
+  RuleRootMFA:
+    Type: AWS::Config::ConfigRule
+    DependsOn: ConfigRecorder
+    Properties:
+      ConfigRuleName: root-account-mfa-enabled
+      Source:
+        Owner: AWS
+        SourceIdentifier: ROOT_ACCOUNT_MFA_ENABLED
+
+  RuleUnrestrictedSSH:
+    Type: AWS::Config::ConfigRule
+    DependsOn: ConfigRecorder
+    Properties:
+      ConfigRuleName: restricted-ssh
+      Source:
+        Owner: AWS
+        SourceIdentifier: INCOMING_SSH_DISABLED
+
+  # ---------------------------------------------------------------------------
+  # GuardDuty
+  # ---------------------------------------------------------------------------
+  GuardDutyDetector:
+    Type: AWS::GuardDuty::Detector
+    Condition: ShouldEnableGuardDuty
+    Properties:
+      Enable: true
+      FindingPublishingFrequency: FIFTEEN_MINUTES
+
+  # ---------------------------------------------------------------------------
+  # Account-level guardrails
+  # ---------------------------------------------------------------------------
+  # NOTE: account-level S3 public access blocking is deliberately absent.
+  #
+  # There is no native CloudFormation resource for it - it is an S3 Control
+  # API call (PutPublicAccessBlock), and doing it here would need a custom
+  # resource backed by Lambda. That is a real amount of machinery for one
+  # setting, and a Lambda-backed custom resource that fails leaves the stack
+  # in a state somebody has to unpick by hand.
+  #
+  # The bucket above sets PublicAccessBlockConfiguration on itself, which
+  # covers what this template creates. Organization-wide enforcement belongs
+  # in a Service Control Policy instead, which is a better fit anyway because
+  # it cannot be turned off from inside the account.
+
+  SecurityNotifications:
+    Type: AWS::SNS::Topic
+    Condition: HasNotificationEmail
+    Properties:
+      TopicName: !Sub '${AWS::StackName}-security'
+      KmsMasterKeyId: alias/aws/sns
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref NotificationEmail
+
+Outputs:
+  TrailBucketName:
+    Description: Bucket holding CloudTrail and Config history
+    Value: !Ref TrailBucket
+    Export:
+      Name: !Sub '${AWS::StackName}-TrailBucket'
+
+  TrailArn:
+    Value: !GetAtt Trail.Arn
+
+  ConfigRuleCount:
+    Description: Config rules deployed by this baseline
+    Value: '4'

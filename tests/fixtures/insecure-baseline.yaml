@@ -1,0 +1,45 @@
+AWSTemplateFormatVersion: '2010-09-09'
+
+# DELIBERATELY INSECURE. This fixture must be REJECTED by the checks in
+# tests/test_templates.py.
+#
+# It exists because a linter that has only ever seen correct input is a
+# linter nobody has tested. Every fault here is one the real template gets
+# right, so if a check silently stops working, this file starts passing and
+# the test suite says so.
+
+Description: A baseline with every control removed
+
+Resources:
+  # fault: no encryption, no public access block, no versioning
+  TrailBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: my-audit-logs
+
+  # fault: single-region trail, no log file validation
+  Trail:
+    Type: AWS::CloudTrail::Trail
+    Properties:
+      TrailName: weak-trail
+      S3BucketName: !Ref TrailBucket
+      IsLogging: true
+      IsMultiRegionTrail: false
+      EnableLogFileValidation: false
+
+  # fault: wide-open security group
+  OpenSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: everything
+      SecurityGroupIngress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+
+  # fault: unencrypted volume
+  Volume:
+    Type: AWS::EC2::Volume
+    Properties:
+      AvailabilityZone: ca-central-1a
+      Size: 8
+      Encrypted: false

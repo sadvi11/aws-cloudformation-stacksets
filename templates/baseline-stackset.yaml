@@ -1,0 +1,76 @@
+AWSTemplateFormatVersion: '2010-09-09'
+
+Description: >-
+  The StackSet that deploys security-baseline.yaml to every account in the
+  organization, including accounts created after this is deployed.
+
+# =============================================================================
+# SERVICE_MANAGED vs SELF_MANAGED
+# =============================================================================
+# SELF_MANAGED requires an execution role in every target account and an
+# administration role in the management account, created by hand or by yet
+# another mechanism. It works, and it is one more thing to get wrong per
+# account.
+#
+# SERVICE_MANAGED uses Organizations' own trust relationship. Combined with
+# AutoDeployment below, an account created tomorrow receives the baseline with
+# nobody doing anything - which is the only version of "every account is
+# covered" that survives contact with reality.
+# =============================================================================
+
+Parameters:
+  TargetOrganizationalUnitIds:
+    Type: CommaDelimitedList
+    Description: >-
+      OU IDs to deploy into. Targeting OUs rather than account IDs is what
+      makes this automatic - a new account in the OU inherits the baseline.
+
+  TargetRegions:
+    Type: CommaDelimitedList
+    Default: 'ca-central-1'
+    Description: >-
+      Canadian regions only, matching the data residency SCP. A StackSet that
+      deploys outside the permitted regions fails per account and is confusing
+      to diagnose.
+
+  BaselineTemplateUrl:
+    Type: String
+    Description: S3 URL of security-baseline.yaml
+
+Resources:
+  SecurityBaselineStackSet:
+    Type: AWS::CloudFormation::StackSet
+    Properties:
+      StackSetName: security-baseline
+      Description: CloudTrail, Config, GuardDuty in every account
+      PermissionModel: SERVICE_MANAGED
+      TemplateURL: !Ref BaselineTemplateUrl
+      Capabilities:
+        # The baseline creates an IAM role for Config. Without this the
+        # StackSet fails in every account with an unhelpful message.
+        - CAPABILITY_NAMED_IAM
+
+      AutoDeployment:
+        Enabled: true
+        # If an account leaves the OU, remove the baseline with it rather than
+        # orphaning a stack nobody owns in an account nobody governs.
+        RetainStacksOnAccountRemoval: false
+
+      OperationPreferences:
+        # Deploy to one account first. If the baseline is broken, it breaks in
+        # one account rather than all of them simultaneously.
+        MaxConcurrentCount: 1
+        # Stop the whole operation on the first failure. The default tolerates
+        # failures and continues, which turns one bad template into many
+        # half-configured accounts.
+        FailureToleranceCount: 0
+        RegionConcurrencyType: SEQUENTIAL
+
+      StackInstancesGroup:
+        - DeploymentTargets:
+            OrganizationalUnitIds: !Ref TargetOrganizationalUnitIds
+          Regions: !Ref TargetRegions
+
+Outputs:
+  StackSetId:
+    Value: !Ref SecurityBaselineStackSet
